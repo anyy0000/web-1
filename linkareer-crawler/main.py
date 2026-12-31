@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -27,6 +28,8 @@ from summarizer import Summarizer
 import ocr
 
 ROOT = Path(__file__).resolve().parent
+MAX_FAILS_IN_A_ROW = 8   # 상세 페이지가 이만큼 연속 실패하면 사이트 쪽 장애·제한으로 본다
+COOLDOWN_SEC = 120       # 한 번 쉬었다가 다시 시도하고, 그래도 안 되면 이번 실행에서는 그만 읽는다
 
 
 def main() -> int:
@@ -84,7 +87,8 @@ def main() -> int:
 
     new_rows, seen_rows = [], []
     fetched: dict[str, Activity] = {}  # 이번 실행에서 본문까지 읽은 추천·검토 공고 (_요약대기 탭용)
-    stats = {"목록": 0, "신규": 0, "재검사": 0, "추천": 0, "검토": 0, "제외": 0, "오류": 0}
+    fails_in_a_row, cooled_down, stopped = 0, False, False
+    stats = {"목록": 0, "신규": 0, "재검사": 0, "추천": 0, "검토": 0, "제외": 0, "오류": 0, "보류": 0}
     for kind, path in crawl_cfg.get("lists", {}).items():
         print(f"[{kind}] 목록 수집 중...")
         try:
@@ -99,6 +103,9 @@ def main() -> int:
             rechecking = a.id in recheck
             if a.id in seen and not rechecking:
                 continue
+            if stopped:
+                stats["보류"] += 1  # _seen 에 기록하지 않음 → 다음 실행 때 이어서
+                continue
             seen.add(a.id)
             recheck.discard(a.id)  # 두 목록에 같은 공고가 있어도 한 번만
             stats["재검사" if rechecking else "신규"] += 1
@@ -108,7 +115,18 @@ def main() -> int:
                 except Exception as e:  # noqa: BLE001
                     print(f"  ! 상세 실패 {a.url}: {e}", file=sys.stderr)
                     stats["오류"] += 1
+                    fails_in_a_row += 1
+                    if fails_in_a_row >= MAX_FAILS_IN_A_ROW:
+                        if cooled_down:
+                            stopped = True
+                            print("  ! 상세 페이지가 계속 실패해 이번 실행은 여기까지만 읽습니다. "
+                                  "못 읽은 공고는 다음 실행 때 이어서 읽습니다", file=sys.stderr)
+                        else:
+                            cooled_down, fails_in_a_row = True, 0
+                            print(f"  · 상세 페이지 연속 실패 → {COOLDOWN_SEC}초 쉬고 계속")
+                            time.sleep(COOLDOWN_SEC)
                     continue  # _seen 에 기록하지 않음 → 다음 실행 때 재시도
+                fails_in_a_row = 0
                 if use_ocr and ocr.needs_ocr(a):
                     print(f"  · 포스터 OCR: {a.title[:30]} ({ocr.read_posters(client, a)}자)")
             if a.close_date and a.close_date < today:
@@ -156,7 +174,7 @@ def main() -> int:
     if isinstance(primary, SheetStorage) and stats["목록"]:
         try:
             write_pending(primary, rows, fetched, client, use_ocr,
-                          config.get("summary", {}).get("backfill_per_run", 30))
+                          0 if stopped else config.get("summary", {}).get("backfill_per_run", 30))
         except Exception as e:  # noqa: BLE001 - 공고 목록은 이미 저장됨
             print(f"  ! _요약대기 탭 저장 실패(목록은 저장됨): {type(e).__name__}: {e}", file=sys.stderr)
     if primary and stats["목록"] and not stats["오류"]:

@@ -35,7 +35,7 @@ jobs:
           # Gemini/Claude API로 바로 요약하려면 아래 줄을 추가하세요 (선택):
           #   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           #   ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python main.py
+        run: python -u main.py
       - name: 이번 실행 결과 엑셀 업로드
         if: always()
         uses: actions/upload-artifact@v4
