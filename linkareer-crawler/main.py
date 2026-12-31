@@ -21,7 +21,8 @@ import yaml
 
 from crawler import KST, Activity, LinkareerClient
 from filters import RelevanceFilter
-from storage import ExcelStorage, SheetStorage, dedupe_rows, merge_rows, to_date
+from storage import (PENDING_BODY_CHARS, ExcelStorage, SheetStorage, dedupe_rows, merge_rows,
+                     needs_sentence_summary, to_date)
 from summarizer import Summarizer
 import ocr
 
@@ -82,6 +83,7 @@ def main() -> int:
     print(f"요약 방식: {summarizer.mode}, 포스터 OCR: {'사용' if use_ocr else '미설치/꺼짐'}")
 
     new_rows, seen_rows = [], []
+    fetched: dict[str, Activity] = {}  # 이번 실행에서 본문까지 읽은 추천·검토 공고 (_요약대기 탭용)
     stats = {"목록": 0, "신규": 0, "재검사": 0, "추천": 0, "검토": 0, "제외": 0, "오류": 0}
     for kind, path in crawl_cfg.get("lists", {}).items():
         print(f"[{kind}] 목록 수집 중...")
@@ -123,6 +125,8 @@ def main() -> int:
             summary, prepare, target = summarizer.summarize(a)
             print(f"  + [{m.label}] {a.title} / {a.organizer or '-'}")
             new_rows.append(to_row(a, m, summary, prepare, target, today))
+            if fetch_detail:
+                fetched[a.id] = a
 
     # 설정이 바뀌었으면 이미 시트에 있는 공고의 추천도도 새 조건으로 다시 매긴다
     dropped = backfill(existing, client, relevance, summarizer, config, use_ocr,
@@ -149,6 +153,12 @@ def main() -> int:
     for s in storages:
         s.save(rows, seen_rows)
         print(f"저장 완료: {type(s).__name__} (신규 {len(new_rows)}건, 전체 {len(rows)}건)")
+    if isinstance(primary, SheetStorage) and stats["목록"]:
+        try:
+            write_pending(primary, rows, fetched, client, use_ocr,
+                          config.get("summary", {}).get("backfill_per_run", 30))
+        except Exception as e:  # noqa: BLE001 - 공고 목록은 이미 저장됨
+            print(f"  ! _요약대기 탭 저장 실패(목록은 저장됨): {type(e).__name__}: {e}", file=sys.stderr)
     if primary and stats["목록"] and not stats["오류"]:
         primary.set_fingerprint(fingerprint)  # 목록을 끝까지 다 본 실행에서만 갱신
 
@@ -166,6 +176,39 @@ def to_row(a: Activity, m, summary: str, prepare: str, target: str, today) -> di
         "내용요약": summary, "준비할 것": prepare, "참가대상": target, "추천이유": " / ".join(m.reasons),
         "시상(만원)": a.reward or "", "링크": a.url, "수집일": today.isoformat(),
     }
+
+
+def write_pending(sheet: SheetStorage, rows: list[dict], fetched: dict[str, Activity], client,
+                  use_ocr: bool, fetch_limit: int) -> None:
+    """문장 요약이 아직 없는 공고의 본문을 _요약대기 탭에 적는다.
+    요약하는 Claude 예약 작업은 이 탭만 읽으면 되므로 웹 접속(과 그 승인)이 필요 없다."""
+    have = sheet.load_pending()
+    out: list[list[str]] = []
+    for r in rows:
+        if not needs_sentence_summary(r):
+            continue
+        aid = r["ID"]
+        a = fetched.get(aid)
+        if a is None and aid in have:
+            out.append(have[aid])
+            continue
+        if a is None:
+            if fetch_limit <= 0:
+                continue  # 다음 실행 때 이어서
+            fetch_limit -= 1
+            a = Activity(id=aid, kind=str(r.get("구분", "")))
+            try:
+                client.enrich(a)
+            except Exception as e:  # noqa: BLE001 - 내려간 공고 등
+                print(f"  ! 요약용 본문 실패 {a.url}: {e}", file=sys.stderr)
+                continue
+            if use_ocr and ocr.needs_ocr(a):
+                ocr.read_posters(client, a)
+        body = " ".join(a.description.replace("[포스터 OCR]", " (아래는 포스터 글자 인식 결과, 오타 있음) ").split())
+        out.append([aid, str(r.get("제목", "")), str(r.get("주최", "")), str(to_date(r.get("마감일")) or ""),
+                    ", ".join(a.targets), body[:PENDING_BODY_CHARS]])
+    sheet.save_pending(out, datetime.now(KST).strftime("%Y-%m-%d %H:%M"))
+    print(f"요약 대기: {len(out)}건 (_요약대기 탭)")
 
 
 def backfill(rows: list[dict], client, relevance, summarizer, config, use_ocr: bool,

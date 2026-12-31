@@ -5,6 +5,7 @@
   - 메인 탭 "링커리어": 매칭된 공고
   - "_seen" 탭: 이미 확인한 공고 ID (제외된 것 포함 → 다음 실행 때 다시 읽지 않음)
   - "설정" 탭 (구글시트만): 관심기업/관심분야/키워드를 시트에서 직접 추가
+  - "_요약대기" 탭 (구글시트만): Claude가 문장으로 요약할 공고의 본문. Claude는 웹 접속 없이 이 탭만 읽는다
 """
 
 from __future__ import annotations
@@ -26,6 +27,9 @@ DEADLINE_COL = chr(ord("A") + HEADER.index("마감일"))
 MAIN_TAB = "링커리어"
 SEEN_TAB = "_seen"
 SETTINGS_TAB = "설정"
+PENDING_TAB = "_요약대기"
+PENDING_HEADER = ["ID", "제목", "주최", "마감일", "링커리어 표기 대상", "본문"]
+PENDING_BODY_CHARS = 2500
 SETTINGS_HEADER = ["구분", "값", "메모"]
 # 설정 탭 구분 ↔ config.yaml 키 (처음 한 번 config.yaml 내용을 시트로 옮긴다)
 SETTING_KINDS = {
@@ -124,6 +128,12 @@ def merge_rows(existing: list[dict], new: list[dict]) -> list[dict]:
                 if v not in (None, "") and old.get(k) in (None, ""):
                     old[k] = v
     return list(by_id.values())
+
+
+def needs_sentence_summary(r: dict) -> bool:
+    """Claude가 아직 문장으로 요약하지 않은 행 (빈칸이거나 무료 발췌만 들어 있음)."""
+    text = str(r.get("내용요약", "") or "").strip()
+    return not text or text.startswith(("(발췌)", "(포스터 OCR)"))
 
 
 def _title_key(title) -> str:
@@ -274,6 +284,26 @@ class SheetStorage:
     def set_fingerprint(self, value: str) -> None:
         self._ensure_seen_columns()
         self.seen_ws.update([["설정 지문(자동)", value]], "D1")
+
+    def _pending_sheet(self):
+        ws = self._get_or_create(PENDING_TAB, PENDING_HEADER)
+        if ws.col_count < 9:  # H1:I1 에 마지막 수집 시각을 적음
+            ws.resize(cols=9)
+        return ws
+
+    def load_pending(self) -> dict[str, list[str]]:
+        """_요약대기 탭에 이미 본문이 있는 공고 {ID: 행}."""
+        n = len(PENDING_HEADER)
+        return {str(r[0]): (r + [""] * n)[:n] for r in self._pending_sheet().get_all_values()[1:] if r and r[0]}
+
+    def save_pending(self, rows: list[list[str]], finished_at: str) -> None:
+        ws = self._pending_sheet()
+        ws.batch_clear(["A2:F"])
+        if ws.row_count < len(rows) + 1:
+            ws.resize(rows=len(rows) + 50)
+        if rows:
+            ws.update(rows, "A2", value_input_option="RAW")
+        ws.update([["마지막 수집(KST)", finished_at]], "H1", value_input_option="RAW")
 
     def load_settings(self) -> dict[str, list[str]] | None:
         settings: dict[str, list[str]] = {}
